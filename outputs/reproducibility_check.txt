@@ -1,0 +1,5 @@
+PASS: README figures match data/merged_clean.csv
+Figures computed: 2026-07-22
+Aligned hours: 17,472
+Delivery-date clusters: 728
+CSV SHA-256: 6f8c7a8f3fed42ce083c3803f25b1611815169954aa29eb8ef68172fd6f470d8

@@ -1,0 +1,10 @@
+metric,value
+mae_gw,1.6430733459249083
+rmse_gw,2.1488841165491053
+bias_gw,-1.319480683379121
+median_error_gw,-1.0945
+p90_absolute_error_gw,3.5944
+positive_miss_rate,0.20495650183150182
+large_positive_miss_rate,0.016140109890109892
+large_positive_miss_count,282.0
+sample_size,17472.0
