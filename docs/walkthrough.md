@@ -47,3 +47,14 @@ prices."
 "The project shows a reproducible public-data pipeline, point-in-time feature
 discipline, day-clustered inference and a market specification that improves
 when residual demand replaces wind alone."
+
+**Optional 30 seconds | Price forecast model**
+
+Open the Price forecast model tab. "Using only gate-time wind forecasts,
+lagged prices and demand, and the calendar, gradient boosting cuts MAE from
+£16.71 for yesterday's price to £11.61/MWh over 18 walk-forward folds. Removing
+the wind forecast costs £4.56 of MAE, so wind carries real predictive value.
+The 80% band only covers 73.9% of hours, and logistic regression beats boosting
+on negative prices. I report both as measured. I verified wind and demand timestamps.
+The pipeline can replay dated price revisions, but the historical IMRP file
+only has a file update time. These scores assume earlier prices were available."

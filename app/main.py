@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 import sys
 
@@ -10,6 +12,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+from sklearn.metrics import precision_recall_curve
 import streamlit as st
 
 
@@ -29,6 +32,8 @@ from src.analytics import (  # noqa: E402
 
 
 DATA_PATH = PROJECT_ROOT / "data" / "merged_clean.csv"
+MODEL_METRICS_PATH = PROJECT_ROOT / "outputs" / "ml" / "metrics.json"
+MODEL_PREDICTIONS_PATH = PROJECT_ROOT / "outputs" / "ml" / "predictions.csv"
 TEAL = "#087F8C"
 NAVY = "#19324D"
 CORAL = "#E76F51"
@@ -57,6 +62,31 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+
+@st.cache_data
+def load_model_outputs(
+    metrics_path: Path, predictions_path: Path, mtime: float
+) -> tuple[dict, pd.DataFrame]:
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    predictions = pd.read_csv(
+        predictions_path,
+        parse_dates=["delivery_start_utc", "gate_cutoff_utc", "refit_cutoff_utc"],
+    )
+    predictions["delivery_start_local"] = predictions["delivery_start_utc"].dt.tz_convert(
+        "Europe/London"
+    )
+    predictions["market_delivery_date"] = pd.to_datetime(predictions["market_delivery_date"])
+    return metrics, predictions
+
+
+@st.cache_data
+def source_hash(path: Path, mtime: float) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def optional_number(value: float | None, pattern: str) -> str:
+    return "n/a" if value is None or pd.isna(value) else pattern.format(value)
 
 
 @st.cache_data
@@ -205,8 +235,8 @@ metric_columns[1].metric(
 metric_columns[2].metric("Pooled R²", f"{residual_regression.r_squared:.3f}")
 metric_columns[3].metric("Within-day R²", f"{day_fe_regression.r_squared:.3f}")
 
-merit_tab, forecast_tab, method_tab = st.tabs(
-    ["Merit-order view", "Forecast diagnostics", "Method and data"]
+merit_tab, forecast_tab, model_tab, method_tab = st.tabs(
+    ["Merit-order view", "Forecast diagnostics", "Price forecast model", "Method and data"]
 )
 
 with merit_tab:
@@ -553,6 +583,354 @@ with forecast_tab:
         file_name="gb_day_ahead_wind_filtered.csv",
         mime="text/csv",
     )
+
+with model_tab:
+    if not (MODEL_METRICS_PATH.exists() and MODEL_PREDICTIONS_PATH.exists()):
+        st.warning("Forecast model outputs are missing. Build them offline, then reload.")
+        st.code("python -m src.ml", language="bash")
+    else:
+        model_metrics, model_predictions = load_model_outputs(
+            MODEL_METRICS_PATH,
+            MODEL_PREDICTIONS_PATH,
+            MODEL_METRICS_PATH.stat().st_mtime,
+        )
+        if model_metrics["source_csv_sha256"] != source_hash(
+            DATA_PATH, DATA_PATH.stat().st_mtime
+        ):
+            st.warning(
+                "These model outputs were built from a different version of "
+                "`data/merged_clean.csv`. Rerun `python -m src.ml` to refresh them."
+            )
+
+        evaluation = model_metrics["evaluation"]
+        point = model_metrics["point"]
+        comparisons = model_metrics["comparisons"]
+        wind_value = model_metrics["wind_ablation"]["wind_value"]
+        quantile = model_metrics["quantile"]
+        classifier = model_metrics["classifier"]
+
+        st.markdown("### Forecasting the hourly day-ahead price before the gate")
+        st.markdown(
+            f"**Target:** {model_metrics['target']}. **Information cutoff:** 09:50 "
+            f"Europe/London on the day before delivery. **Evaluation:** "
+            f"{evaluation['folds']} monthly walk-forward folds, "
+            f"{pd.Timestamp(evaluation['test_start']):%d %b %Y} to "
+            f"{pd.Timestamp(evaluation['test_end']):%d %b %Y}, "
+            f"{evaluation['predictions_per_model']:,} unseen hours per model. Each "
+            f"fold is refit on available earlier market days at the first gate of its month."
+        )
+        indo_path = DATA_PATH.with_name("indo_releases.csv.gz")
+        if not indo_path.exists() or model_metrics.get("indo_sha256") != source_hash(
+            indo_path, indo_path.stat().st_mtime
+        ):
+            st.warning("The INDO release archive is missing or differs from the model input.")
+        st.info(
+            f"**{model_metrics['timing_label']}.** Wind and both demand readings "
+            "are checked against the forecast gate. "
+            + ("Price lags and training labels use the supplied release history. "
+               if "price_releases_sha256" in model_metrics else
+               "Historical IMRP release times are unavailable. Price lags and training "
+               "labels assume earlier auction results were available. ")
+            + "Metrics cover the full test period and ignore the sidebar date filter."
+        )
+
+        model_cards = st.columns(4)
+        gbm_vs_yesterday = comparisons["gbm_vs_persistence_1d"]
+        model_cards[0].metric("Gradient boosting MAE", f"£{point['gbm']['mae']:.2f}/MWh")
+        model_cards[1].metric(
+            "vs yesterday's price",
+            f"{signed_money(gbm_vs_yesterday['difference_gbp_mwh'])}/MWh",
+            help=(
+                f"Change in MAE. 95% delivery-day bootstrap CI: "
+                f"£{gbm_vs_yesterday['ci_low']:.2f} to £{gbm_vs_yesterday['ci_high']:.2f}."
+            ),
+        )
+        model_cards[2].metric(
+            "MAE cost of removing wind",
+            f"{signed_money(wind_value['difference_gbp_mwh'])}/MWh",
+            help=(
+                f"95% delivery-day bootstrap CI: £{wind_value['ci_low']:.2f} to "
+                f"£{wind_value['ci_high']:.2f}."
+            ),
+        )
+        model_cards[3].metric(
+            "P10–P90 coverage",
+            f"{quantile['coverage_p10_p90']:.1%}",
+            help="Share of test hours inside the 80% prediction band. Nominal: 80%.",
+        )
+
+        st.markdown("#### Model comparison on identical test hours")
+        comparison_rows = []
+        for name, values in point.items():
+            change = comparisons.get(f"gbm_vs_{name}")
+            comparison_rows.append(
+                {
+                    "Model": values["label"],
+                    "MAE (£/MWh)": values["mae"],
+                    "RMSE (£/MWh)": values["rmse"],
+                    "Out-of-sample R²": values["r_squared"],
+                    "Boosting MAE minus this model": (
+                        f"{signed_money(change['difference_gbp_mwh'])} "
+                        f"[{change['ci_low']:.2f}, {change['ci_high']:.2f}]"
+                        if change
+                        else "—"
+                    ),
+                }
+            )
+        st.dataframe(
+            pd.DataFrame(comparison_rows),
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "MAE (£/MWh)": st.column_config.NumberColumn(format="£%.2f"),
+                "RMSE (£/MWh)": st.column_config.NumberColumn(format="£%.2f"),
+                "Out-of-sample R²": st.column_config.NumberColumn(format="%.3f"),
+            },
+        )
+        st.caption(
+            f"Boosting beat yesterday's price in "
+            f"{model_metrics['months_gbm_beats_yesterday']} of "
+            f"{model_metrics['months']} test months. Brackets are 95% intervals from "
+            f"{wind_value['clusters']} resampled delivery days. Pooled scores are "
+            "computed over all test hours, not averaged across months."
+        )
+
+        st.markdown("#### Do gate-time wind forecasts add predictive value?")
+        ablation = model_metrics["wind_ablation"]
+        st.markdown(
+            f"Refitting boosting on the same folds without the wind forecast raises "
+            f"MAE from **£{ablation['with_wind_mae']:.2f}** to "
+            f"**£{ablation['without_wind_mae']:.2f}/MWh**, a change of "
+            f"**{signed_money(wind_value['difference_gbp_mwh'])}** (95% CI "
+            f"£{wind_value['ci_low']:.2f} to £{wind_value['ci_high']:.2f}). This "
+            "measures incremental predictive value beyond lagged prices, lagged "
+            "demand and the calendar. It is not a causal effect."
+        )
+        monthly = pd.DataFrame(model_metrics["monthly"])
+        monthly["month_start"] = pd.to_datetime(monthly["month"])
+        monthly_figure = go.Figure()
+        for column, label, colour, dash in (
+            ("mae_persistence_1d", "Yesterday, same hour", GOLD, "solid"),
+            ("mae_gbm_no_wind", "Boosting without wind", CORAL, "dash"),
+            ("mae_gbm", "Boosting with wind", TEAL, "solid"),
+        ):
+            monthly_figure.add_trace(
+                go.Scatter(
+                    x=monthly["month_start"],
+                    y=monthly[column],
+                    name=label,
+                    mode="lines+markers",
+                    line=dict(color=colour, width=3, dash=dash),
+                    hovertemplate="%{x|%b %Y}: £%{y:.2f}<extra>" + label + "</extra>",
+                )
+            )
+        monthly_figure.update_layout(title="Monthly MAE (£/MWh)")
+        monthly_figure.update_yaxes(title="MAE (£/MWh)", rangemode="tozero")
+        st.plotly_chart(chart_layout(monthly_figure, 380), width="stretch")
+
+        st.markdown("#### Selected week: actual price and prediction band")
+        week_starts = (
+            model_predictions["market_delivery_date"]
+            .dt.to_period("W-SUN")
+            .dt.start_time.drop_duplicates()
+            .sort_values()
+        )
+        selected_week = st.selectbox(
+            "Week beginning",
+            options=list(week_starts),
+            index=len(week_starts) - 2,
+            format_func=lambda value: f"{value:%d %b %Y}",
+        )
+        week = model_predictions[
+            model_predictions["market_delivery_date"].between(
+                selected_week, selected_week + pd.Timedelta(days=6)
+            )
+        ]
+        band_figure = go.Figure()
+        band_figure.add_trace(
+            go.Scatter(
+                x=week["delivery_start_local"], y=week["q90"], mode="lines",
+                line=dict(width=0), showlegend=False, hoverinfo="skip",
+            )
+        )
+        band_figure.add_trace(
+            go.Scatter(
+                x=week["delivery_start_local"], y=week["q10"], mode="lines",
+                line=dict(width=0), fill="tonexty", fillcolor="rgba(8,127,140,0.18)",
+                name="P10–P90 band", hovertemplate="P10 £%{y:.2f}<extra></extra>",
+            )
+        )
+        band_figure.add_trace(
+            go.Scatter(
+                x=week["delivery_start_local"], y=week["q50"], mode="lines",
+                name="P50 (median model)", line=dict(color=TEAL, width=1.5, dash="dot"),
+                hovertemplate="P50 £%{y:.2f}<extra></extra>",
+            )
+        )
+        band_figure.add_trace(
+            go.Scatter(
+                x=week["delivery_start_local"], y=week["pred_gbm"], mode="lines",
+                name="Boosting forecast (squared error)", line=dict(color=TEAL, width=2.5),
+                hovertemplate="Forecast £%{y:.2f}<extra></extra>",
+            )
+        )
+        band_figure.add_trace(
+            go.Scatter(
+                x=week["delivery_start_local"], y=week["price_gbp_mwh"], mode="lines",
+                name="Actual price", line=dict(color=NAVY, width=2.5),
+                hovertemplate="Actual £%{y:.2f}<extra></extra>",
+            )
+        )
+        band_figure.update_yaxes(title="£/MWh")
+        st.plotly_chart(chart_layout(band_figure, 440), width="stretch")
+        week_inside = week["price_gbp_mwh"].between(week["q10"], week["q90"])
+        week_columns = st.columns(3)
+        week_columns[0].metric(
+            "Selected week: boosting MAE",
+            f"£{(week['price_gbp_mwh'] - week['pred_gbm']).abs().mean():.2f}",
+        )
+        week_columns[1].metric(
+            "Selected week: yesterday MAE",
+            f"£{(week['price_gbp_mwh'] - week['pred_persistence_1d']).abs().mean():.2f}",
+        )
+        week_columns[2].metric("Selected week: band coverage", f"{week_inside.mean():.0%}")
+
+        st.markdown("#### Interval diagnostics (full test period)")
+        interval_left, interval_right = st.columns((1.6, 1), gap="large")
+        with interval_left:
+            coverage_figure = go.Figure(
+                go.Bar(
+                    x=monthly["month_start"],
+                    y=monthly["interval_coverage"],
+                    marker_color=TEAL,
+                    hovertemplate="%{x|%b %Y}: %{y:.1%}<extra></extra>",
+                    name="Coverage",
+                )
+            )
+            coverage_figure.add_hline(
+                y=quantile["nominal_coverage"], line_dash="dash", line_color=CORAL,
+                annotation_text="80% nominal",
+            )
+            coverage_figure.update_layout(title="P10–P90 coverage by month", showlegend=False)
+            coverage_figure.update_yaxes(tickformat=".0%", range=[0, 1])
+            st.plotly_chart(chart_layout(coverage_figure, 340), width="stretch")
+        with interval_right:
+            st.markdown(
+                f"- Coverage: **{quantile['coverage_p10_p90']:.1%}** against 80% nominal\n"
+                f"- Mean band width: **£{quantile['mean_width_gbp_mwh']:.2f}/MWh**\n"
+                f"- Raw quantile crossing before sorting: "
+                f"**{quantile['raw_crossing_rate']:.2%}** of hours\n"
+                f"- Pinball loss: P10 **{quantile['pinball_loss']['q10']:.2f}**, "
+                f"P50 **{quantile['pinball_loss']['q50']:.2f}**, "
+                f"P90 **{quantile['pinball_loss']['q90']:.2f}**\n"
+                f"- P50 MAE: **£{quantile['p50_mae']:.2f}/MWh**"
+            )
+            if quantile["coverage_p10_p90"] < quantile["nominal_coverage"]:
+                st.caption(
+                    "The band is too narrow overall: realised prices fall outside "
+                    "it more often than the nominal 20%."
+                )
+
+        st.markdown("#### Negative-price classifier")
+        st.markdown(
+            f"Target: {classifier['target']}. The test period has "
+            f"**{classifier['test_events']} negative hours out of "
+            f"{classifier['test_hours']:,} ({classifier['test_prevalence']:.2%})**. "
+            f"The alert threshold is fixed in advance at "
+            f"**{classifier['alert_threshold']:.0%}** probability and was not tuned on "
+            f"test outcomes. The Brier reference forecasts each fold's training "
+            f"prevalence for every hour (**{classifier['reference_brier']:.4f}**)."
+        )
+        classifier_rows = [
+            {
+                "Model": values["label"],
+                "Average precision": values["average_precision"],
+                "ROC AUC": values["roc_auc"],
+                "Brier": values["brier"],
+                "Alerts": values["alerts"],
+                "Precision": values["precision"],
+                "Recall": values["recall"],
+            }
+            for values in classifier["models"].values()
+        ]
+        classifier_left, classifier_right = st.columns((1, 1), gap="large")
+        with classifier_left:
+            st.dataframe(
+                pd.DataFrame(classifier_rows),
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "Average precision": st.column_config.NumberColumn(format="%.3f"),
+                    "ROC AUC": st.column_config.NumberColumn(format="%.3f"),
+                    "Brier": st.column_config.NumberColumn(format="%.4f"),
+                    "Precision": st.column_config.NumberColumn(format="%.2f"),
+                    "Recall": st.column_config.NumberColumn(format="%.2f"),
+                },
+            )
+            st.caption(
+                f"Average precision should be read against the test prevalence of "
+                f"{classifier['test_prevalence']:.3f}, the score of an uninformative model."
+            )
+        with classifier_right:
+            pr_figure = go.Figure()
+            labels = model_predictions["is_negative"].astype(bool)
+            for name, colour in (("logistic", NAVY), ("gbm", TEAL)):
+                precision, recall, _ = precision_recall_curve(
+                    labels, model_predictions[f"prob_negative_{name}"]
+                )
+                pr_figure.add_trace(
+                    go.Scatter(
+                        x=recall, y=precision, mode="lines",
+                        name=classifier["models"][name]["label"],
+                        line=dict(color=colour, width=2.5),
+                    )
+                )
+            pr_figure.add_hline(
+                y=classifier["test_prevalence"], line_dash="dash", line_color=CORAL,
+                annotation_text="Prevalence",
+            )
+            pr_figure.update_layout(title="Precision–recall curve")
+            pr_figure.update_xaxes(title="Recall", range=[0, 1])
+            pr_figure.update_yaxes(title="Precision", range=[0, 1.02])
+            st.plotly_chart(chart_layout(pr_figure, 360), width="stretch")
+
+        monthly_classifier = pd.DataFrame(model_metrics["classifier_monthly"])
+        monthly_display = pd.DataFrame(
+            {
+                "Month": monthly_classifier["month"],
+                "Negative hours": monthly_classifier["events"],
+                "Logistic alerts": monthly_classifier["logistic_alerts"],
+                "Logistic false alerts": monthly_classifier["logistic_false_alerts"],
+                "Logistic recall": monthly_classifier["logistic_recall"].map(
+                    lambda v: optional_number(v, "{:.2f}")
+                ),
+                "Logistic precision": monthly_classifier["logistic_precision"].map(
+                    lambda v: optional_number(v, "{:.2f}")
+                ),
+                "Boosting alerts": monthly_classifier["gbm_alerts"],
+                "Boosting false alerts": monthly_classifier["gbm_false_alerts"],
+                "Boosting recall": monthly_classifier["gbm_recall"].map(
+                    lambda v: optional_number(v, "{:.2f}")
+                ),
+                "Logistic Brier": monthly_classifier["logistic_brier"].map("{:.4f}".format),
+                "Boosting Brier": monthly_classifier["gbm_brier"].map("{:.4f}".format),
+                "Reference Brier": monthly_classifier["reference_brier"].map("{:.4f}".format),
+            }
+        )
+        with st.expander("Monthly classifier results"):
+            st.dataframe(monthly_display, hide_index=True, width="stretch")
+            st.caption(
+                "Recall is unavailable in months with no negative hours. Precision is "
+                "unavailable in months with no alerts."
+            )
+
+        st.markdown(
+            '<p class="fine-print">IMRP is a weighted EPEX and Nord Pool day-ahead '
+            "reference, so this does not forecast the exact N2EX clearing price. No "
+            "trading profit is simulated. Hyperparameters were fixed before "
+            "evaluation and not tuned.</p>",
+            unsafe_allow_html=True,
+        )
 
 with method_tab:
     st.markdown("### Reproducible, keyless data path")

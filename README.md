@@ -87,6 +87,88 @@ bootstrap interval of roughly **-£3.10 to +£1.89/MWh**. The interval spans zer
 More importantly, the day-ahead price is fixed before actual wind is known, so
 this is not a backtest of an intraday strategy.
 
+## Price forecast model
+
+`src/ml.py` asks whether a gradient-boosted model can forecast the hourly GB
+IMRP price more accurately than simple and linear baselines, using a
+09:50 London cutoff on the day before delivery. Historical IMRP availability is assumed.
+
+**Features:** the gate-time WINDFOR forecast, the same local hour's price on
+market days D−1 and D−7, the same local hour's INDO demand on D−2, and calendar
+terms (hour sine/cosine, weekday, month sine/cosine). Demand uses D−2 because
+D−1 is only partly metered at the gate. Lags join on market date and local clock
+hour, not `shift(24)`. The repeated autumn 01:00 hour is averaged, and the
+missing spring 01:00 hour is filled from 00:00 and flagged. Actual wind, current
+demand and realised residual demand are excluded.
+
+**Evaluation:** 18 monthly expanding-window folds. Each fold is refit at the
+first gate of its month on every earlier market day from 29 July 2024. All
+models are scored on the same 12,815 unseen hours, 1 February 2025 to 19 July
+2026. Hyperparameters were fixed before evaluation (100 iterations, 15 leaves,
+learning rate 0.05, no early stopping). Intervals on MAE differences come from
+2,000 delivery-day block bootstrap resamples.
+
+| Model | MAE (£/MWh) | RMSE (£/MWh) | Out-of-sample R² |
+|---|---:|---:|---:|
+| Yesterday, same hour | 16.71 | 26.88 | 0.246 |
+| Last week, same hour | 21.24 | 32.00 | -0.069 |
+| Linear (OLS) | 15.34 | 20.03 | 0.581 |
+| Hour-of-week fixed effects | 15.34 | 19.71 | 0.594 |
+| **Gradient boosting** | **11.61** | **16.90** | **0.702** |
+
+- Boosting lowers MAE by **£5.10/MWh** against yesterday's price (95% CI
+  £4.09 to £6.12) and by **£3.72** against the fixed-effects model (95% CI
+  £3.21 to £4.21). It beats yesterday's price in 16 of 18 test months.
+- **Wind ablation:** refitting boosting on the same folds without the wind
+  forecast raises MAE to **£16.17/MWh**, a cost of **£4.56** (95% CI £3.75 to
+  £5.32). Gate-time wind forecasts carry substantial predictive value beyond
+  lagged prices, lagged demand and the calendar. This is incremental
+  predictive value, not a causal effect.
+- **Quantiles:** P10/P50/P90 boosting models give **73.9%** P10–P90 coverage
+  against 80% nominal, with a mean width of **£33.33/MWh**. The band is too
+  narrow, especially in volatile months such as March 2026 (46%). Raw quantile
+  crossing occurred in 0.67% of hours before sorting.
+- **Negative prices:** the test period has **219 negative hours out of 12,815
+  (1.71%)**. Logistic regression scores average precision **0.556** and Brier
+  **0.0115**. Boosting scores **0.383** and **0.0140**. The reference Brier,
+  which forecasts each fold's training prevalence, is 0.0168. At a predeclared
+  10% threshold, logistic regression catches 80% of negative hours at 26%
+  precision. The simpler model wins this task, and the result is reported
+  as measured.
+
+### Point-in-time controls and historical results
+
+The pipeline checks WINDFOR publication times and looks up both half-hourly
+INDO readings as of each gate before averaging them. The offline archive
+`data/indo_releases.csv.gz` contains startTime, publishTime and demand from
+Elexon INDO, retrieved with `fetch_demand_outturn("2024-07-22", "2026-07-19")`.
+Each prediction records the latest publication used for its demand lag.
+
+**The scores above are retrospective.** The LCCC IMRP snapshot has a single
+file update timestamp. Earlier prices and training labels are assumed available
+after the corresponding auctions. IMRP is a weighted GB reference price.
+These results measure forecast accuracy, not trading returns.
+
+```bash
+python -m src.ml
+```
+
+For a fully timestamped run, supply an archive of actual IMRP releases with
+columns `delivery_start_utc,published_at_utc,price_gbp_mwh`. Use ISO timestamps
+with UTC offsets, one row per hourly interval and revision. The archive must
+cover both lag horizons. The code checks timestamps but cannot authenticate
+the archive. Never substitute auction schedules for publication evidence.
+
+```bash
+python -m src.ml --price-releases data/raw/imrp_releases.csv --output outputs/ml_asof
+```
+
+This mode selects the latest eligible price separately for each daily lag
+and each monthly training cutoff. Missing lag releases stop the run. Unreleased
+labels are excluded from fitting. Final prices are used for scoring. The tests
+use synthetic price revisions to exercise this mode. The dashboard reads
+`outputs/ml` by default. See the [forecast specification](docs/forecast-plan.md).
+
 ## Quick start
 
 Python 3.11 or later is recommended.
@@ -173,6 +255,10 @@ if their within-day variation were relevant.
   checks and comparison with the wind-only model.
 - Forecast diagnostics: MAE, RMSE, mean bias, error distribution and the
   secondary 2 GW comparison.
+- Price forecast model: walk-forward model comparison, wind ablation, a
+  selectable week with the P10–P90 band, interval coverage by month and
+  negative-price classifier diagnostics. It reads the saved `outputs/ml` files
+  and warns if they were built from a different CSV.
 - Method and data: point-in-time audit, coverage checks and model limitations.
 
 Run the automated checks with:
@@ -234,8 +320,10 @@ src/fetch_imrp.py       Long-history GB IMRP client
 src/fetch_n2ex.py       Exact recent N2EX client
 src/clean_data.py       Point-in-time selection and UTC alignment
 src/analytics.py        Regression and forecast diagnostics
+src/ml.py               Walk-forward price forecasts, quantiles and classifier
 src/pipeline.py         Command-line pipeline
-tests/                  Cleaning, analytics and clock-change tests
+tests/                  Cleaning, analytics, forecast-model and clock-change tests
+docs/forecast-plan.md   Forecast model specification
 docs/walkthrough.md     Two-minute demo script
 outputs/                Generated audit, tables and interactive charts
 ```
